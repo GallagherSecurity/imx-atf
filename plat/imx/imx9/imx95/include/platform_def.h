@@ -13,7 +13,12 @@
 #define PLATFORM_LINKER_FORMAT		"elf64-littleaarch64"
 #define PLATFORM_LINKER_ARCH		aarch64
 
+#if defined(IMAGE_BL2)
+/* mbedTLS signature verification needs a deeper stack than BL31 */
+#define PLATFORM_STACK_SIZE		0x2000
+#else
 #define PLATFORM_STACK_SIZE		0xB00
+#endif
 #define CACHE_WRITEBACK_GRANULE		64
 
 #define PLAT_PRIMARY_CPU		U(0x0)
@@ -33,9 +38,63 @@
 #define BL31_BASE			U(0x8A200000)
 #define BL31_LIMIT			U(0x8A240000)
 
+/*
+ * BL2 runs at EL3 from OCRAM, at the address the boot ROM normally loads
+ * U-Boot SPL to (A55 view).
+ */
+#define BL2_BASE			U(0x20480000)
+#define BL2_LIMIT			U(0x204D0000)
+
+/*
+ * FIP location.
+ * - Default: BL2 reads it from the eMMC user area at IMX_FIP_MMC_BASE, using
+ *   IMX_FIP_BASE as the bounce buffer for block reads.
+ * - IMX95_FIP_MMAP=1: the boot ROM has already copied it to IMX_FIP_BASE
+ *   (packed as a data image in the same boot container as BL2).
+ * IMX_FIP_BASE is inside the A55 secure DDR region.
+ */
+#define IMX_FIP_BASE			U(0x8A400000)
+#define IMX_FIP_SIZE			U(0x00800000)
+#ifndef IMX_FIP_MMC_BASE
+#define IMX_FIP_MMC_BASE		U(0x300000)
+#endif
+
+/*
+ * BL2 talks SCMI to the System Manager as the "AP-NS" agent, through MU2:
+ * that agent owns the debug UART and the uSDHC. BL31 uses MU1 ("AP-S").
+ */
+#define IMX95_BL2_SCMI_MU_BASE		U(0x445B0000)
+#define IMX95_BL2_SCMI_PAYLOAD_BASE	U(0x445B1000)
+
+/* Debug UART (LPUART1) System Manager clock identifier */
+#define IMX95_SCMI_CLK_LPUART1		U(52)
+
+/* eMMC controller and its System Manager (SCMI) clock identifiers */
+#define IMX95_USDHC1_BASE		U(0x42850000)
+#define IMX95_SCMI_CLK_SYSPLL1_PFD1	U(9)
+#define IMX95_SCMI_CLK_USDHC1		U(158)
+/*
+ * Non-secure DDR the uSDHC does its DMA on (the uSDHC is a non-secure bus
+ * master). Must be able to hold the largest single read, IMX_FIP_SIZE, and
+ * lie in memory the System Manager gives to the non-secure A55 world.
+ */
+#define IMX95_USDHC_DMA_BASE		U(0x8E000000)
+#define IMX95_USDHC_DMA_SIZE		IMX_FIP_SIZE
+/* The uSDHC driver assumes this source clock rate */
+#define IMX95_USDHC_SRC_CLK_RATE	U(200000000)
+
+/* DDR window mapped by BL2: covers the FIP and the BL31/BL32/BL33 targets */
+#define IMX_BL2_DDR_BASE		U(0x80000000)
+#define IMX_BL2_DDR_SIZE		U(0x40000000)
+
+#define MAX_IO_HANDLES			3U
+#define MAX_IO_DEVICES			2U
+#define MAX_IO_BLOCK_DEVICES		1U
+
 /* non-secure uboot base */
 /* TODO */
 #define PLAT_NS_IMAGE_OFFSET		U(0x90200000)
+#define PLAT_NS_IMAGE_SIZE		U(0x00800000)
 #define BL32_FDT_OVERLAY_ADDR           (PLAT_NS_IMAGE_OFFSET + 0x3000000)
 
 /* GICv4 base address */
@@ -114,6 +173,7 @@
 #define AIPS1_MAP	MAP_REGION_FLAT(AIPS1_BASE, AIPSx_SIZE, MT_DEVICE | MT_RW)
 #define GPIO2_MAP	MAP_REGION_FLAT(GPIO2_BASE, 0x20000, MT_DEVICE | MT_RW)
 #define GPIO4_MAP	MAP_REGION_FLAT(GPIO4_BASE, 0x20000, MT_DEVICE | MT_RW)
+#define AIPS3_MAP	MAP_REGION_FLAT(AIPS3_BASE, AIPSx_SIZE, MT_DEVICE | MT_RW)
 #define ELE_MAP		MAP_REGION_FLAT(ELE_MU_BASE, 0x10000, MT_DEVICE | MT_RW)
 
 #endif /* PLATFORM_DEF_H */

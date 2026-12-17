@@ -23,6 +23,12 @@
 #define ADTC_MASK_SD			(BIT_32(6U) | BIT_32(17U) | BIT_32(18U) |\
 					 BIT_32(24U) | BIT_32(25U))
 #define ADTC_MASK_ACMD			(BIT_64(51U))
+/*
+ * eMMC numbers its commands differently: CMD8 (SEND_EXT_CSD) reads a data
+ * block, and CMD6 (SWITCH) has no data phase.
+ */
+#define ADTC_MASK_EMMC			(BIT_32(8U) | BIT_32(17U) | BIT_32(18U) |\
+					 BIT_32(24U) | BIT_32(25U))
 
 #define USDHC_TIMEOUT_US	(1U * 1000U) /* 1 msec */
 #define USDHC_TRANSFER_TIMEOUT	(1U * 1000U * 1000U) /* 1 sec */
@@ -51,7 +57,16 @@ static const struct mmc_ops imx_usdhc_ops = {
 };
 
 static imx_usdhc_params_t imx_usdhc_params;
+static bool imx_usdhc_is_emmc;
 static struct imx_usdhc_device_data imx_usdhc_data;
+
+/*
+ * Optional DMA bounce buffer, see imx_usdhc_set_dma_bounce(). When set, the
+ * controller always transfers to/from this buffer and the data is copied
+ * between it and the caller's buffer.
+ */
+static uintptr_t imx_usdhc_bounce_base;
+static size_t imx_usdhc_bounce_size;
 
 static bool imx_usdhc_is_buf_valid(void)
 {
@@ -182,8 +197,15 @@ static void imx_usdhc_initialize(void)
 
 	udelay(100);
 
-	/* Clear read/write ready status */
-	mmio_clrbits32(reg_base + INTSTATEN, INTSTATEN_BRR | INTSTATEN_BWR);
+	/*
+	 * Enable the status bits that are polled in imx_usdhc_send_cmd(): they
+	 * are not all enabled out of reset on every SoC (i.MX95), and INTSTAT
+	 * then never reports a command as complete. Buffer read/write ready
+	 * are left off, transfers use DMA.
+	 */
+	mmio_write_32(reg_base + INTSTATEN,
+		      (EMMC_INTSTATEN_BITS | INTSTAT_DMAE) &
+		      ~(INTSTATEN_BRR | INTSTATEN_BWR));
 
 	/* configure as little endian */
 	mmio_write_32(reg_base + PROTCTRL, PROTCTRL_LE);
@@ -194,6 +216,16 @@ static void imx_usdhc_initialize(void)
 
 	/* set wartermark level as 16 for safe for MMC */
 	mmio_clrsetbits32(reg_base + WATERMARKLEV, WMKLV_MASK, 16 | (16 << 16));
+
+	/*
+	 * The card needs at least 74 clock cycles after power-up before the
+	 * first command. The controller gates the card clock while the bus is
+	 * idle, so force it on for 1 ms (about 400 cycles at 400 kHz). This
+	 * matters when nothing has used the card yet, e.g. a USB download boot.
+	 */
+	mmio_setbits32(reg_base + VENDSPEC, VENDSPEC_FRC_SDCLK_ON);
+	udelay(1000);
+	mmio_clrbits32(reg_base + VENDSPEC, VENDSPEC_FRC_SDCLK_ON);
 }
 
 static bool is_data_transfer_to_card(const struct mmc_cmd *cmd)
@@ -208,6 +240,10 @@ static bool is_data_transfer_cmd(const struct mmc_cmd *cmd)
 	uintptr_t reg_base = imx_usdhc_params.reg_base;
 	unsigned int cmd_idx = cmd->cmd_idx;
 	uint32_t xfer_type;
+
+	if (imx_usdhc_is_emmc) {
+		return (ADTC_MASK_EMMC & BIT_32(cmd_idx)) != 0U;
+	}
 
 	xfer_type = mmio_read_32(reg_base + XFERTYPE);
 
@@ -330,6 +366,11 @@ static int imx_usdhc_send_cmd(struct mmc_cmd *cmd)
 		}
 		ERROR("imx_usdhc mmc cmd %d state 0x%x errno=%d\n",
 		      cmd->cmd_idx, intstat, err);
+		ERROR("  pstate 0x%x intstaten 0x%x sysctrl 0x%x vendspec 0x%x\n",
+		      mmio_read_32(reg_base + PSTATE),
+		      mmio_read_32(reg_base + INTSTATEN),
+		      mmio_read_32(reg_base + SYSCTRL),
+		      mmio_read_32(reg_base + VENDSPEC));
 		goto out;
 	}
 
@@ -363,7 +404,8 @@ static int imx_usdhc_send_cmd(struct mmc_cmd *cmd)
 		}
 
 		if (err == -ETIMEDOUT) {
-			ERROR("Timeout in block transfer\n");
+			ERROR("Timeout in block transfer, cmd %d state 0x%x\n",
+			      cmd->cmd_idx, intstat);
 			goto out;
 		}
 	}
@@ -418,12 +460,31 @@ static int imx_usdhc_set_ios(unsigned int clk, unsigned int width)
 
 static int imx_usdhc_prepare(int lba, uintptr_t buf, size_t size)
 {
+	if (imx_usdhc_bounce_size != 0U) {
+		if (size > imx_usdhc_bounce_size) {
+			ERROR("imx_usdhc: transfer of %zu bytes exceeds the DMA bounce buffer\n",
+			      size);
+			return -ENOMEM;
+		}
+
+		/* The direction is not known here: fine for a write too */
+		memcpy((void *)imx_usdhc_bounce_base, (void *)buf, size);
+		flush_dcache_range(imx_usdhc_bounce_base, size);
+		return imx_usdhc_save_buf_data(imx_usdhc_bounce_base, size);
+	}
+
 	flush_dcache_range(buf, size);
 	return imx_usdhc_save_buf_data(buf, size);
 }
 
 static int imx_usdhc_read(int lba, uintptr_t buf, size_t size)
 {
+	if (imx_usdhc_bounce_size != 0U) {
+		inv_dcache_range(imx_usdhc_bounce_base, size);
+		memcpy((void *)buf, (void *)imx_usdhc_bounce_base, size);
+		return 0;
+	}
+
 	inv_dcache_range(buf, size);
 	return 0;
 }
@@ -431,6 +492,21 @@ static int imx_usdhc_read(int lba, uintptr_t buf, size_t size)
 static int imx_usdhc_write(int lba, uintptr_t buf, size_t size)
 {
 	return 0;
+}
+
+/*
+ * Make the controller do its DMA on [base, base + size) instead of on the
+ * caller's buffers. Needed where the uSDHC, as a bus master, is not allowed
+ * to access the memory the callers use: on i.MX95 it is a non-secure master
+ * and cannot reach the secure memory BL2 runs from and loads images to.
+ * Call before imx_usdhc_init(). The buffer must be cache line aligned.
+ */
+void imx_usdhc_set_dma_bounce(uintptr_t base, size_t size)
+{
+	assert((base & (CACHE_WRITEBACK_GRANULE - 1U)) == 0U);
+
+	imx_usdhc_bounce_base = base;
+	imx_usdhc_bounce_size = size;
 }
 
 void imx_usdhc_init(imx_usdhc_params_t *params,
@@ -455,6 +531,7 @@ void imx_usdhc_init(imx_usdhc_params_t *params,
 #endif
 
 	memcpy(&imx_usdhc_params, params, sizeof(imx_usdhc_params_t));
+	imx_usdhc_is_emmc = (mmc_dev_info->mmc_dev_type == MMC_IS_EMMC);
 	mmc_init(&imx_usdhc_ops, params->clk_rate, params->bus_width,
 		 params->flags, mmc_dev_info);
 }

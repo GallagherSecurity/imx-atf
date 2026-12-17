@@ -55,6 +55,8 @@ func console_lpuart_putc
 	ldr	w2, [x1, #STAT]
 	tbz	w2, #23, 2b
 	str	w0, [x1, #DATA]
+	/* 0 on success: putchar() treats anything else as an error */
+	mov	w0, #0
 	ret
 putc_error:
 	mov	w0, #-1

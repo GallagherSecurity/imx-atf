@@ -17,6 +17,7 @@ typedef struct imx_usdhc_params {
 	unsigned int	flags;
 } imx_usdhc_params_t;
 
+void imx_usdhc_set_dma_bounce(uintptr_t base, size_t size);
 void imx_usdhc_init(imx_usdhc_params_t *params,
 		    struct mmc_device_info *mmc_dev_info);
 
@@ -126,6 +127,7 @@ void imx_usdhc_init(imx_usdhc_params_t *params,
 #define VENDSPEC_PER_CLKEN	BIT_32(13U)
 #define VENDSPEC_AHB_CLKEN	BIT_32(12U)
 #define VENDSPEC_IPG_CLKEN	BIT_32(11U)
+#define VENDSPEC_FRC_SDCLK_ON	BIT_32(8U)
 #define VENDSPEC_AC12_CHKBUSY	BIT_32(3U)
 #define VENDSPEC_EXTDMA		BIT_32(0U)
 #define VENDSPEC_INIT		(VENDSPEC_RSRV1	| VENDSPEC_CARD_CLKEN | \
